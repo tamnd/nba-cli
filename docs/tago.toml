@@ -1,0 +1,10 @@
+title       = "nba"
+baseURL     = "https://nba-cli.tamnd.com/"
+description = "A command line for nba."
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/nba-cli"
