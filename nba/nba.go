@@ -1,59 +1,47 @@
 // Package nba is the library behind the nba command line:
-// the HTTP client, request shaping, and the typed data models for nba.
+// the HTTP client, request shaping, and the typed data models for
+// stats.nba.com.
 //
-// The Client here is the spine every command shares. It sets a real
-// User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// The NBA Stats API requires specific HTTP headers on every request or it
+// returns 403. This client sets all required headers automatically.
 package nba
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
-	"strings"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to nba. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "nba/dev (+https://github.com/tamnd/nba-cli)"
-
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at nba.com; change it once you
-// know the real endpoints you want to read.
-const Host = "nba.com"
+// Host is the NBA Stats API host.
+const Host = "stats.nba.com"
 
 // BaseURL is the root every request is built from.
 const BaseURL = "https://" + Host
 
-// Client talks to nba over HTTP.
+// Client talks to stats.nba.com over HTTP.
 type Client struct {
-	HTTP      *http.Client
-	UserAgent string
-	// Rate is the minimum gap between requests. Zero means no pacing.
+	HTTP    *http.Client
 	Rate    time.Duration
 	Retries int
 
 	last time.Time
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
+// NewClient returns a Client with sensible defaults: a 30s timeout, a 500ms
+// minimum gap between requests, and three retries on transient errors.
 func NewClient() *Client {
 	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
-		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
+		HTTP:    &http.Client{Timeout: 30 * time.Second},
+		Rate:    500 * time.Millisecond,
+		Retries: 3,
 	}
 }
 
-// Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
+// Get fetches url and returns the response body. It paces and retries
+// according to the client settings.
 func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt <= c.Retries; attempt++ {
@@ -82,7 +70,12 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 	if err != nil {
 		return nil, false, err
 	}
-	req.Header.Set("User-Agent", c.UserAgent)
+	// The NBA Stats API requires these exact headers or returns 403.
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+	req.Header.Set("Referer", "https://www.nba.com")
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Origin", "https://www.nba.com")
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -123,48 +116,189 @@ func backoff(attempt int) time.Duration {
 	return d
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on nba.com. It is a stand-in for the typed records you
-// will model from the real nba endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `nba cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
+// --- NBA API response types ---
+
+// nbaResultSets is the envelope all NBA Stats API responses share.
+type nbaResultSets struct {
+	ResultSets []struct {
+		Name    string          `json:"name"`
+		Headers []string        `json:"headers"`
+		RowSet  [][]interface{} `json:"rowSet"`
+	} `json:"resultSets"`
 }
 
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
+// findResultSet finds a named result set in an nbaResultSets response.
+func findResultSet(rs nbaResultSets, name string) (headers []string, rows [][]interface{}, err error) {
+	for _, s := range rs.ResultSets {
+		if s.Name == name {
+			return s.Headers, s.RowSet, nil
+		}
+	}
+	return nil, nil, fmt.Errorf("result set %q not found", name)
+}
+
+// rowToMap converts a row and its headers into a map for easy field access.
+func rowToMap(headers []string, row []interface{}) map[string]interface{} {
+	m := make(map[string]interface{}, len(headers))
+	for i, h := range headers {
+		if i < len(row) {
+			m[h] = row[i]
+		}
+	}
+	return m
+}
+
+// decodeResultSets parses the raw JSON body into nbaResultSets.
+func decodeResultSets(body []byte) (nbaResultSets, error) {
+	var rs nbaResultSets
+	if err := json.Unmarshal(body, &rs); err != nil {
+		return rs, fmt.Errorf("decode nba response: %w", err)
+	}
+	return rs, nil
+}
+
+// asInt converts an interface{} value to int (NBA API returns numbers as float64).
+func asInt(v interface{}) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	}
+	return 0
+}
+
+// asFloat converts an interface{} value to float64.
+func asFloat(v interface{}) float64 {
+	if n, ok := v.(float64); ok {
+		return n
+	}
+	return 0
+}
+
+// asStr converts an interface{} value to string.
+func asStr(v interface{}) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+// --- Output types ---
+
+// Standing is one team's season standing.
+type Standing struct {
+	TeamID     int     `kit:"id" json:"team_id"`
+	City       string  `json:"city"`
+	Name       string  `json:"name"`
+	Conference string  `json:"conference"`
+	Division   string  `json:"division"`
+	Wins       int     `json:"wins"`
+	Losses     int     `json:"losses"`
+	WinPct     float64 `json:"win_pct"`
+}
+
+// TeamStats holds per-game averages for one team in a season.
+type TeamStats struct {
+	TeamID  int     `kit:"id" json:"team_id"`
+	Name    string  `json:"name"`
+	GP      int     `json:"games_played"`
+	Wins    int     `json:"wins"`
+	Losses  int     `json:"losses"`
+	PTS     float64 `json:"pts_per_game"`
+	REB     float64 `json:"reb_per_game"`
+	AST     float64 `json:"ast_per_game"`
+}
+
+// Game is one game from the scoreboard.
+type Game struct {
+	GameID     string `kit:"id" json:"game_id"`
+	Date       string `json:"date"`
+	HomeTeamID int    `json:"home_team_id"`
+	AwayTeamID int    `json:"away_team_id"`
+	StatusText string `json:"status"`
+	Season     string `json:"season"`
+}
+
+// RosterPlayer is one player entry on a team roster.
+type RosterPlayer struct {
+	TeamID   int    `kit:"id" json:"team_id"`
+	Name     string `json:"name"`
+	Number   string `json:"number"`
+	Position string `json:"position"`
+	Height   string `json:"height"`
+	Weight   string `json:"weight"`
+}
+
+// --- Client methods ---
+
+// GetStandings fetches league standings for the given season.
+func (c *Client) GetStandings(ctx context.Context, season string) ([]*Standing, error) {
+	url := BaseURL + "/stats/leaguestandings?LeagueID=00&Season=" + season + "&SeasonType=Regular+Season"
 	body, err := c.Get(ctx, url)
 	if err != nil {
 		return nil, err
 	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
-}
-
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
+	rs, err := decodeResultSets(body)
 	if err != nil {
 		return nil, err
 	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
+	headers, rows, err := findResultSet(rs, "Standings")
+	if err != nil {
+		return nil, err
+	}
+	var out []*Standing
+	for _, row := range rows {
+		m := rowToMap(headers, row)
+		out = append(out, &Standing{
+			TeamID:     asInt(m["TeamID"]),
+			City:       asStr(m["TeamCity"]),
+			Name:       asStr(m["TeamName"]),
+			Conference: asStr(m["Conference"]),
+			Division:   asStr(m["Division"]),
+			Wins:       asInt(m["WINS"]),
+			Losses:     asInt(m["LOSSES"]),
+			WinPct:     asFloat(m["WinPCT"]),
+		})
+	}
+	return out, nil
+}
+
+// GetTeamStats fetches per-game team stats for the given season.
+func (c *Client) GetTeamStats(ctx context.Context, season string, limit int) ([]*TeamStats, error) {
+	url := BaseURL + "/stats/leaguedashteamstats?" +
+		"Conference=&DateFrom=&DateTo=&Division=&GameScope=&GameSegment=" +
+		"&LastNGames=0&LeagueID=00&Location=&MeasureType=Base&Month=0" +
+		"&OpponentTeamID=0&Outcome=&PORound=0&PaceAdjust=N&PerMode=PerGame" +
+		"&Period=0&PlayerExperience=&PlayerPosition=&PlusMinus=N&Rank=N" +
+		"&Season=" + season +
+		"&SeasonSegment=&SeasonType=Regular+Season&ShotClockRange=" +
+		"&StarterBench=&TeamID=0&TwoWay=0&VsConference=&VsDivision="
+	body, err := c.Get(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	rs, err := decodeResultSets(body)
+	if err != nil {
+		return nil, err
+	}
+	headers, rows, err := findResultSet(rs, "LeagueDashTeamStats")
+	if err != nil {
+		return nil, err
+	}
+	var out []*TeamStats
+	for _, row := range rows {
+		m := rowToMap(headers, row)
+		out = append(out, &TeamStats{
+			TeamID:  asInt(m["TEAM_ID"]),
+			Name:    asStr(m["TEAM_NAME"]),
+			GP:      asInt(m["GP"]),
+			Wins:    asInt(m["W"]),
+			Losses:  asInt(m["L"]),
+			PTS:     asFloat(m["PTS"]),
+			REB:     asFloat(m["REB"]),
+			AST:     asFloat(m["AST"]),
+		})
 		if limit > 0 && len(out) >= limit {
 			break
 		}
@@ -172,29 +306,62 @@ func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page
 	return out, nil
 }
 
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
+// GetScoreboard fetches the game scoreboard for a given date (YYYY-MM-DD).
+func (c *Client) GetScoreboard(ctx context.Context, date string) ([]*Game, error) {
+	url := BaseURL + "/stats/scoreboardv2?DayOffset=0&GameDate=" + date + "&LeagueID=00"
+	body, err := c.Get(ctx, url)
+	if err != nil {
+		return nil, err
 	}
-	return out
+	rs, err := decodeResultSets(body)
+	if err != nil {
+		return nil, err
+	}
+	headers, rows, err := findResultSet(rs, "GameHeader")
+	if err != nil {
+		return nil, err
+	}
+	var out []*Game
+	for _, row := range rows {
+		m := rowToMap(headers, row)
+		out = append(out, &Game{
+			GameID:     asStr(m["GAME_ID"]),
+			Date:       asStr(m["GAME_DATE_EST"]),
+			HomeTeamID: asInt(m["HOME_TEAM_ID"]),
+			AwayTeamID: asInt(m["VISITOR_TEAM_ID"]),
+			StatusText: asStr(m["GAME_STATUS_TEXT"]),
+			Season:     asStr(m["SEASON"]),
+		})
+	}
+	return out, nil
 }
 
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
+// GetRoster fetches the roster for a team in a given season.
+func (c *Client) GetRoster(ctx context.Context, teamID int, season string) ([]*RosterPlayer, error) {
+	url := fmt.Sprintf("%s/stats/commonteamroster?TeamID=%d&Season=%s", BaseURL, teamID, season)
+	body, err := c.Get(ctx, url)
+	if err != nil {
+		return nil, err
 	}
-	return s
+	rs, err := decodeResultSets(body)
+	if err != nil {
+		return nil, err
+	}
+	headers, rows, err := findResultSet(rs, "CommonTeamRoster")
+	if err != nil {
+		return nil, err
+	}
+	var out []*RosterPlayer
+	for _, row := range rows {
+		m := rowToMap(headers, row)
+		out = append(out, &RosterPlayer{
+			TeamID:   asInt(m["TeamID"]),
+			Name:     asStr(m["PLAYER"]),
+			Number:   asStr(m["NUM"]),
+			Position: asStr(m["POSITION"]),
+			Height:   asStr(m["HEIGHT"]),
+			Weight:   asStr(m["WEIGHT"]),
+		})
+	}
+	return out, nil
 }
